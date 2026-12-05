@@ -15,22 +15,19 @@ router = APIRouter(
 
 
 class ChatMessage(BaseModel):
-    role: str = Field(
-        pattern="^(user|assistant)$"
-    )
-    content: str = Field(
-        min_length=1,
-        max_length=4000,
-    )
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class MediaAttachment(BaseModel):
+    mime_type: str = Field(min_length=3, max_length=100)
+    data: str = Field(min_length=10)
 
 
 class ChatRequest(BaseModel):
-    messages: list[ChatMessage] = Field(
-        min_length=1,
-        max_length=20,
-    )
-
+    messages: list[ChatMessage] = Field(min_length=1, max_length=20)
     farmer_context: dict[str, Any] | None = None
+    attachments: list[MediaAttachment] | None = Field(default=None, max_length=3)
 
 
 @router.post("/chat")
@@ -39,11 +36,13 @@ def chat(request: ChatRequest):
         service = ChatbotService()
 
         result = service.chat(
-            [
-                message.model_dump()
-                for message in request.messages
-            ],
+            [message.model_dump() for message in request.messages],
             farmer_context=request.farmer_context,
+            attachments=(
+                [att.model_dump() for att in request.attachments]
+                if request.attachments
+                else None
+            ),
         )
 
         return {
