@@ -1,10 +1,16 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type Message = {
   role: "user" | "assistant";
   content: string;
+  attachmentLabel?: string;
+};
+
+type AttachmentPayload = {
+  mime_type: string;
+  data: string;
 };
 
 const API_URL =
@@ -14,7 +20,7 @@ const API_URL =
 const initialMessage: Message = {
   role: "assistant",
   content:
-    "Namaste! Main Sahayak hoon. 🌾\n\nMain aapko procurement centre choose karne mein help kar sakta hoon. Aap crop aur quantity bataiye. Recommendation ke liye aapki location bhi chahiye hogi.",
+    "Namaste! Main Sahayak hoon. 🌾\n\nMain aapko best procurement centre choose karne, fasal (grain) ki quality check karne, aur kharid parchi samjhane mein help kar sakta hoon.\n\nAap type kar sakte hain, 🎤 bol kar pooch sakte hain, ya 📷 fasal/parchi ki photo bhej sakte hain!",
 };
 
 export default function FarmerChatPage() {
@@ -28,14 +34,26 @@ export default function FarmerChatPage() {
   const [farmerId, setFarmerId] = useState<string | undefined>();
   const [bookingId, setBookingId] = useState<string | undefined>();
 
+  // Multimodal attachment states
+  const [pendingAttachment, setPendingAttachment] = useState<{
+    payload: AttachmentPayload;
+    label: string;
+    previewUrl?: string;
+  } | null>(null);
+  const [isRecording, setIsRecording] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+
   useEffect(() => {
     setFarmerId(localStorage.getItem("procuresmart_farmer_id") || undefined);
     setBookingId(localStorage.getItem("procuresmart_booking_id") || undefined);
   }, []);
 
   const canSend = useMemo(
-    () => input.trim().length > 0 && !loading,
-    [input, loading]
+    () => (input.trim().length > 0 || pendingAttachment !== null) && !loading && !isRecording,
+    [input, pendingAttachment, loading, isRecording]
   );
 
   function getLocation() {
@@ -61,7 +79,7 @@ export default function FarmerChatPage() {
           {
             role: "assistant",
             content:
-              "Location mil gayi. Ab aap crop aur quantity bata sakte hain, jaise: Wheat, 25 quintal.",
+              "✓ Location mil gayi! Ab aap crop aur quantity bata sakte hain, jaise: Wheat, 25 quintal.",
           },
         ]);
       },
@@ -79,32 +97,126 @@ export default function FarmerChatPage() {
     );
   }
 
-  async function sendMessage() {
-    if (!canSend) return;
+  function handleImageSelect(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const base64Data = result.split(",")[1];
+      if (!base64Data) return;
+
+      setPendingAttachment({
+        payload: {
+          mime_type: file.type || "image/jpeg",
+          data: base64Data,
+        },
+        label: `📷 ${file.name}`,
+        previewUrl: result,
+      });
+    };
+    reader.readAsDataURL(file);
+    event.target.value = "";
+  }
+
+  async function toggleVoiceRecording() {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const audioBlob = new Blob(audioChunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || "");
+          const base64Data = result.split(",")[1];
+          if (!base64Data) return;
+
+          setPendingAttachment({
+            payload: {
+              mime_type: audioBlob.type || "audio/webm",
+              data: base64Data,
+            },
+            label: "🎤 Voice Note recorded",
+          });
+        };
+        reader.readAsDataURL(audioBlob);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+    } catch {
+      setMessages((current) => [
+        ...current,
+        {
+          role: "assistant",
+          content:
+            "Microphone access nahi mil paya. Please browser permissions mein mic allow karein.",
+        },
+      ]);
+    }
+  }
+
+  async function sendMessage(overrideText?: string) {
+    const textToSend = (overrideText ?? input).trim();
+    if (!textToSend && !pendingAttachment) return;
+    if (loading) return;
+
+    const currentAttachment = pendingAttachment;
+    const displayContent =
+      textToSend ||
+      (currentAttachment?.label.startsWith("🎤")
+        ? "🎤 [Voice Message]"
+        : "📷 Please is photo ko check karke samjhayein.");
 
     const userMessage: Message = {
       role: "user",
-      content: input.trim(),
+      content: displayContent,
+      attachmentLabel: currentAttachment?.label,
     };
 
     const nextMessages = [...messages, userMessage];
     setMessages(nextMessages);
     setInput("");
+    setPendingAttachment(null);
     setLoading(true);
 
     try {
+      const apiMessages = nextMessages.map(({ role, content }) => ({
+        role,
+        content,
+      }));
+
       const response = await fetch(`${API_URL}/chatbot/chat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          messages: nextMessages,
+          messages: apiMessages,
           farmer_context: {
             ...(location || {}),
             farmer_id: farmerId,
             booking_id: bookingId,
           },
+          attachments: currentAttachment ? [currentAttachment.payload] : undefined,
         }),
       });
 
@@ -121,7 +233,7 @@ export default function FarmerChatPage() {
           content: data.message,
         },
       ]);
-    } catch (error) {
+    } catch {
       setMessages((current) => [
         ...current,
         {
@@ -145,14 +257,14 @@ export default function FarmerChatPage() {
                 ProcureSmart
               </p>
               <h1 className="text-xl font-bold text-slate-900">
-                Sahayak
+                Sahayak AI
               </h1>
               <p className="text-sm text-slate-500">
-                Verified procurement guidance assistant
+                Multimodal procurement, crop quality & slip assistant
               </p>
             </div>
             <div className="rounded-full bg-green-50 px-3 py-1 text-xs font-medium text-green-700">
-              AI Assistant
+              Gemini Powered
             </div>
           </div>
         </header>
@@ -172,7 +284,12 @@ export default function FarmerChatPage() {
                     : "rounded-bl-md border border-slate-200 bg-white text-slate-800"
                 }`}
               >
-                {message.content}
+                {message.attachmentLabel && (
+                  <div className="mb-1.5 inline-block rounded-lg bg-black/15 px-2 py-0.5 text-xs font-medium">
+                    {message.attachmentLabel}
+                  </div>
+                )}
+                <div>{message.content}</div>
               </div>
             </div>
           ))}
@@ -180,18 +297,19 @@ export default function FarmerChatPage() {
           {loading && (
             <div className="flex justify-start">
               <div className="rounded-2xl rounded-bl-md border border-slate-200 bg-white px-4 py-3 text-sm text-slate-500">
-                Sahayak verified data check kar raha hai…
+                Sahayak analyze aur verified data check kar raha hai…
               </div>
             </div>
           )}
         </section>
 
         <footer className="border-t bg-white p-4">
-          <div className="mb-3 flex gap-2">
+          {/* Quick Action Pills */}
+          <div className="mb-3 flex flex-wrap gap-2">
             <button
               type="button"
               onClick={getLocation}
-              className={`rounded-xl border px-3 py-2 text-sm font-medium ${
+              className={`rounded-xl border px-3 py-1.5 text-xs font-medium ${
                 location
                   ? "border-green-200 bg-green-50 text-green-700"
                   : "border-slate-200 bg-slate-50 text-slate-700"
@@ -199,22 +317,93 @@ export default function FarmerChatPage() {
             >
               {location ? "✓ Location ready" : "📍 Use my location"}
             </button>
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading}
+              className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              📷 Scan Crop / Slip
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                sendMessage("Mere paas 30 quintal Wheat hai, kaunsa centre best rahega?")
+              }
+              disabled={loading}
+              className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              🌾 Recommend Centre
+            </button>
           </div>
 
+          {/* Pending Photo or Audio Preview */}
+          {pendingAttachment && (
+            <div className="mb-3 flex items-center justify-between rounded-xl border border-green-200 bg-green-50 px-3 py-2 text-xs text-green-800">
+              <div className="flex items-center gap-2">
+                {pendingAttachment.previewUrl && (
+                  <img
+                    src={pendingAttachment.previewUrl}
+                    alt="Preview"
+                    className="h-10 w-10 rounded-lg object-cover"
+                  />
+                )}
+                <span className="font-medium">{pendingAttachment.label}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingAttachment(null)}
+                className="font-semibold text-red-600 hover:underline"
+              >
+                Remove
+              </button>
+            </div>
+          )}
+
+          {/* Hidden Camera / Image Input */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={handleImageSelect}
+            className="hidden"
+          />
+
           <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={toggleVoiceRecording}
+              disabled={loading}
+              title="Voice Note"
+              className={`rounded-xl border px-3.5 py-3 text-sm font-semibold transition ${
+                isRecording
+                  ? "animate-pulse border-red-300 bg-red-600 text-white"
+                  : "border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              {isRecording ? "⏹ Stop" : "🎤"}
+            </button>
+
             <input
               value={input}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") sendMessage();
               }}
-              placeholder="Ask Sahayak…"
+              placeholder={
+                isRecording
+                  ? "Bolte rahiye… Stop dabayein"
+                  : "Boliye ya likhiye (jaise: 25 quintal gehu)…"
+              }
               className="min-w-0 flex-1 rounded-xl border border-slate-300 px-4 py-3 text-sm outline-none focus:border-green-600"
-              disabled={loading}
+              disabled={loading || isRecording}
             />
             <button
               type="button"
-              onClick={sendMessage}
+              onClick={() => sendMessage()}
               disabled={!canSend}
               className="rounded-xl bg-green-700 px-5 py-3 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -223,7 +412,7 @@ export default function FarmerChatPage() {
           </div>
 
           <p className="mt-2 text-center text-[11px] text-slate-400">
-            Prototype data is synthetic. Sahayak does not invent live centre facts.
+            Prototype data is synthetic. Sahayak uses HistGradientBoosting ML & Gemini AI.
           </p>
         </footer>
       </div>
