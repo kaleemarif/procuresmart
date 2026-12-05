@@ -13,8 +13,9 @@ class ChatbotService:
 
     def chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         farmer_context: dict[str, Any] | None = None,
+        attachments: list[dict[str, str]] | None = None,
     ) -> dict:
         return self.adapter.chat(
             messages=messages,
@@ -22,4 +23,5 @@ class ChatbotService:
             tools=TOOL_DEFINITIONS,
             execute_tool=execute_tool,
             farmer_context=farmer_context,
+            attachments=attachments,
         )
